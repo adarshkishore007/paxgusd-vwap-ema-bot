@@ -1,0 +1,458 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Mirrorpip (Customized for Delta Exchange India & TradingView Free Plan)
+//@version=6
+strategy("MIRRORPIP BTC 4H BODY BAND - DELTA INDIA V1", shorttitle="BB4H DELTA IN V1", overlay=true, default_qty_value=1, initial_capital=10000, currency=currency.USD, commission_type=strategy.commission.percent, commission_value=0.059,
+     slippage=1, process_orders_on_close=false, calc_on_every_tick=false, calc_on_order_fills=false, margin_long = 1, margin_short = 1, pyramiding = 2, use_bar_magnifier = false)
+////======================================================
+// RULES (chart: BTCUSD Perpetual / Delta Exchange India, 4h)
+// TradingView Free Plan Notes:
+//   - use_bar_magnifier = false (Bar Magnifier requires Premium+ plan)
+//   - calc_on_every_tick = false (matches confirmed-bar execution cleanly)
+//   - Webhooks require a paid plan; default Alert Mode is "Readable (Free Plan)"
+//     for TradingView app/email/popup notifications (1 active alert limit on Free).
+// Delta Exchange India BTCUSD Perpetual Specs:
+//   - Lot / Contract Size : 0.001 BTC per contract
+//   - Tick Size           : 0.5 USD
+//   - Fees (with 18% GST) : 0.059% taker (0.05% * 1.18) | 0.0236% maker (0.02% * 1.18)
+// Strategy Rules:
+//   - Entry candle   : body |close-open|/open between Min and Max Body % (green = long, red = short)
+//   - Entry          : stop order at entry candle HIGH (long) / LOW (short), valid for the next candle only
+//   - Initial SL     : entry candle LOW (long) / HIGH (short)
+//   - Trail SL       : only on a later same-colour candle with body > Trail Min Body % -> SL to its low/high
+//   - Scale-In       : 1 more leg on a later same-colour qualifying candle (stop order at its high/low)
+//   - Partial Target : Qty % of each leg at +R x Value (R = leg entry - SL at fill)
+//   - Risk < Last Win: after a winning trade, next signal taken only if its risk % < that win %
+//   - Martingale     : Qty x Martingale Qty after N losing trades in a row, back to base after a win
+////======================================================
+////======================================================
+paraTradeMode = input.string(defval="all", title="Trade Type : ", options=["all", "long", "short"], group = "Trade Settings")
+paraSystemMode = input.string(defval="Positional", title="System Mode", options=["Intraday", "Positional"], group = "Trade Settings")
+s = input.session(title='Intraday Start Session:', defval='0000-2000', group='Trade Settings')
+e = input.session(title='Intraday End Session:', defval='2000-2359', group='Trade Settings')
+paraMinBodyPer = input.float(1, title="Min. Body (%)", minval = 0.1, group='Trade Settings', inline = "Body")
+paraMaxBodyPer = input.float(3, title="Max. Body (%)", minval = 0.1, group='Trade Settings', inline = "Body")
+paraScaleInCount = input.int(1, "Max. Scale-In Count", minval = 0, maxval = 1, group = 'Trade Settings', inline = "ScaleIn")
+paraRiskCheck = input.bool(true, "Risk < Last Win?", group = 'Trade Settings', inline = "ScaleIn", tooltip = "After a winning trade, the next signal is taken only if its risk % is below that win %")
+paraMartingaleMode = input.string(title="Martingale Mode", defval='Streak', options=['Off', 'Streak'], group='Trade Settings', inline = "Martingale")
+paraMartingaleQty = input.float(title='Martingale Qty. x', defval=5, minval=1, group='Trade Settings', inline = "Martingale")
+paraMartingaleStreak = input.int(title='After Losses', defval=5, minval=1, group='Trade Settings', inline = "Martingale1", tooltip = "Qty is multiplied after this many losing trades in a row. Resets after a win. Never stacks above the multiplier.")
+paraTGTMode = input.string(defval="R", title="Partial Target : ", options=["Off", "R"], inline = "TGT", group = "Target Settings")
+paraTGT = input.float(4, "Value : ", minval = 0.1, inline = "TGT", group = "Target Settings")
+paraTGTQtyPer = input.float(50, "Qty % : ", minval = 1, maxval = 100, inline = "TGT1", group = "Target Settings")
+paraTSLMode = input.string(defval="Candle", title="Trail SL : ", options=["Off", "Candle"], inline = "TSL", group = "TSL Settings")
+paraTSL = input.float(1, "Min. Body (%) : ", minval = 0.1, inline = "TSL", group = "TSL Settings")
+paraShowDashboard = input.bool(true, "Show Strategy Dashboard")
+paraShowSetups = input.bool(false, "Show Order Setup Markers", tooltip = "Marks only the candles where a breakout entry order is placed for the next candle")
+////======================================================
+////======================================================
+grpAlgo = "Delta Exchange India Setup"
+paraAlertMode = input.string(title='Alert Format', defval='Readable (Free Plan)', options=['Readable (Free Plan)', 'Webhook JSON'], group=grpAlgo, tooltip='TradingView Free plan does not support webhooks. Use Readable mode for popup/email alerts, or switch to Webhook JSON on a paid plan.')
+paraExchange = input.string(title='Exchange', defval='delta_india', group=grpAlgo)
+paraCode = input.string(title='Code', defval='XXXXXX', group=grpAlgo)
+paraSTAG = input.string(title='Strategy Tag', defval='BB4H_DI', group=grpAlgo)
+paraPriceType = input.string(title="Price Type", defval='market', options=['market', 'limit'], group=grpAlgo)
+paraQtyType = input.string(title="Quantity Type", defval='Contracts', options=['Contracts', '$', 'Fixed'], group=grpAlgo, tooltip='Per leg. Contracts: Delta lots (1 lot = 0.001 BTC) / $: USD notional / Fixed: BTC')
+paraQtyEn = input.float(title='Qty. Value', defval=15, minval=0, group=grpAlgo, inline = "Qty")
+paraLotSize = input.float(title='Contract Size (BTC/Lot)', defval=0.001, minval=0.0001, step=0.001, group=grpAlgo, tooltip='Delta Exchange India BTCUSD perpetual = 0.001 BTC per contract')
+paraTickSize = input.float(title='Tick Size (USD)', defval=0.5, minval=0.0, step=0.1, group=grpAlgo, tooltip='Delta Exchange India BTCUSD perpetual = 0.5 USD. Set 0 to disable tick rounding.')
+////======================================================
+////======================================================
+strategy.risk.allow_entry_in(paraTradeMode)
+AlgoBuyCond = paraTradeMode != "short"
+AlgoShortCond = paraTradeMode != "long"
+st = paraSystemMode == "Positional" ? true : not na(time(timeframe.period, s))
+et = paraSystemMode == "Intraday" and not na(time(timeframe.period, e))
+IsIntraday = paraSystemMode == "Intraday"
+BodyPer = math.abs(close - open) / open * 100
+QualifyCond = BodyPer > paraMinBodyPer and BodyPer < paraMaxBodyPer
+TrailCond = paraTSLMode != "Off" and BodyPer > paraTSL
+GreenCandle = close > open
+RedCandle = close < open
+BuySignal = AlgoBuyCond and GreenCandle and QualifyCond and st and barstate.isconfirmed
+ShortSignal = AlgoShortCond and RedCandle and QualifyCond and st and barstate.isconfirmed
+////======================================================
+////======================================================
+symbol = syminfo.ticker
+LESym = str.tostring(syminfo.ticker)
+LXSym = str.tostring(syminfo.ticker)
+SESym = str.tostring(syminfo.ticker)
+SXSym = str.tostring(syminfo.ticker)
+var string QtySuffix = ""
+if paraQtyType == "$"
+    QtySuffix := "$"
+else if paraQtyType == "Contracts"
+    QtySuffix := "L"
+////======================================================
+////======================================================
+RoundToTick(float funcPrice) =>
+    paraTickSize > 0 ? math.round(funcPrice / paraTickSize) * paraTickSize : funcPrice
+
+GetDeltaContracts(float funcBtcQty) =>
+    int lots = int(math.round(funcBtcQty / paraLotSize))
+    lots < 1 and funcBtcQty > 0 ? 1 : lots
+
+GetBaseQty(float funcEntryPrice) =>
+    float rawBtcQty = paraQtyEn
+    if paraQtyType == "$"
+        rawBtcQty := paraQtyEn / funcEntryPrice
+    else if paraQtyType == "Contracts"
+        rawBtcQty := paraQtyEn * paraLotSize
+    int lots = GetDeltaContracts(rawBtcQty)
+    float resultQty = lots * paraLotSize
+    resultQty
+
+GetAlgoQty(float funcQty, float funcPrice) =>
+    float result = funcQty
+    if paraQtyType == "$"
+        result := math.round(funcQty * funcPrice, 2)
+    else if paraQtyType == "Contracts"
+        result := float(GetDeltaContracts(funcQty))
+    else
+        result := math.round(funcQty, 6)
+    result
+
+GetTradeIdx(string funcId) =>
+    int resultIdx = -1
+    if strategy.opentrades > 0
+        for i = 0 to strategy.opentrades - 1
+            if strategy.opentrades.entry_id(i) == funcId
+                resultIdx := i
+    resultIdx
+////======================================================
+FormatReadableAlert(string funcAction, string funcSym, float funcBtcQty, float funcPrice, float funcSL, float funcTP) =>
+    int lots = GetDeltaContracts(funcBtcQty)
+    string slTxt = na(funcSL) ? "NA" : str.tostring(funcSL, format.mintick)
+    string tpTxt = na(funcTP) ? "NA" : str.tostring(funcTP, format.mintick)
+    funcAction + " " + funcSym + " | Lots: " + str.tostring(lots) + " (" + str.tostring(funcBtcQty, "#.####") + " BTC) | Price: " + str.tostring(funcPrice, format.mintick) + " | SL: " + slTxt + " | TP: " + tpTxt
+
+GetMyBuyData(float funcQty, float funcBtcQty, float funcPrice, float funcSL, float funcTP) =>
+    string msg = ""
+    if paraAlertMode == 'Readable (Free Plan)'
+        msg := FormatReadableAlert("BUY", LESym, funcBtcQty, funcPrice, funcSL, funcTP)
+    else
+        msg := '[{ "exchange": "' + paraExchange + '", "price": "' + str.tostring(funcPrice) + '", "chart_symbol": "' + LESym + '", "price_type": "' + paraPriceType + '", "order_type": "BUY", "instrument_type": "PERP", "quantity": "' + str.tostring(funcQty) + QtySuffix + '", "lots": "' + str.tostring(GetDeltaContracts(funcBtcQty)) + '", "tp": "' + (na(funcTP) ? "0" : str.tostring(funcTP)) + '", "sl": "' + (na(funcSL) ? "0" : str.tostring(funcSL)) + '", "code": "' + paraCode + '", "stag": "' + paraSTAG + '"}]'
+    msg
+
+GetMySellData(float funcQty, float funcBtcQty, float funcPrice, float funcSL, float funcTP) =>
+    string msg = ""
+    if paraAlertMode == 'Readable (Free Plan)'
+        msg := FormatReadableAlert("SELL", LXSym, funcBtcQty, funcPrice, funcSL, funcTP)
+    else
+        msg := '[{ "exchange": "' + paraExchange + '", "price": "' + str.tostring(funcPrice) + '", "chart_symbol": "' + LXSym + '", "price_type": "' + paraPriceType + '", "order_type": "SELL", "instrument_type": "PERP", "quantity": "' + str.tostring(funcQty) + QtySuffix + '", "lots": "' + str.tostring(GetDeltaContracts(funcBtcQty)) + '", "tp": "0", "sl": "0", "code": "' + paraCode + '", "stag": "' + paraSTAG + '"}]'
+    msg
+
+GetMyShortData(float funcQty, float funcBtcQty, float funcPrice, float funcSL, float funcTP) =>
+    string msg = ""
+    if paraAlertMode == 'Readable (Free Plan)'
+        msg := FormatReadableAlert("SHORT", SESym, funcBtcQty, funcPrice, funcSL, funcTP)
+    else
+        msg := '[{ "exchange": "' + paraExchange + '", "price": "' + str.tostring(funcPrice) + '", "chart_symbol": "' + SESym + '", "price_type": "' + paraPriceType + '", "order_type": "SHORT", "instrument_type": "PERP", "quantity": "' + str.tostring(funcQty) + QtySuffix + '", "lots": "' + str.tostring(GetDeltaContracts(funcBtcQty)) + '", "tp": "' + (na(funcTP) ? "0" : str.tostring(funcTP)) + '", "sl": "' + (na(funcSL) ? "0" : str.tostring(funcSL)) + '", "code": "' + paraCode + '", "stag": "' + paraSTAG + '"}]'
+    msg
+
+GetMyCoverData(float funcQty, float funcBtcQty, float funcPrice, float funcSL, float funcTP) =>
+    string msg = ""
+    if paraAlertMode == 'Readable (Free Plan)'
+        msg := FormatReadableAlert("COVER", SXSym, funcBtcQty, funcPrice, funcSL, funcTP)
+    else
+        msg := '[{ "exchange": "' + paraExchange + '", "price": "' + str.tostring(funcPrice) + '", "chart_symbol": "' + SXSym + '", "price_type": "' + paraPriceType + '", "order_type": "COVER", "instrument_type": "PERP", "quantity": "' + str.tostring(funcQty) + QtySuffix + '", "lots": "' + str.tostring(GetDeltaContracts(funcBtcQty)) + '", "tp": "0", "sl": "0", "code": "' + paraCode + '", "stag": "' + paraSTAG + '"}]'
+    msg
+////======================================================
+////======================================================
+var float BuyPrice = na
+var float ShortPrice = na
+var float BuySL = na
+var float ShortSL = na
+var float BuyTGT = na
+var float ShortTGT = na
+var float LegSL = na
+var float LegNotional = na
+var float Leg1Price = na
+var float Leg2Price = na
+var float Leg1Qty = 0.0
+var float Leg2Qty = 0.0
+var float TGT1Price = na
+var float TGT2Price = na
+var bool Leg1F = false
+var bool Leg2F = false
+var bool TGT1F = false
+var bool TGT2F = false
+var int LossCtr = 0
+var float MartMulti = 1.0
+var float TradeMulti = 1.0
+var bool RiskCheckF = false
+var float LastWinPer = 0.0
+var float LastPNL = na
+var float SkipPrice = na
+var int SkipDir = 0
+var float NetAtFlat = 0.0
+var int ClosedCtr = 0
+var int tradeCtr = 0
+PartPer = paraTGTMode != "Off" ? paraTGTQtyPer / 100 : 0.0
+PlacedDir = 0
+if barstate.isconfirmed
+    // a skipped signal (Risk < Last Win) uses up the check only if its order would have filled
+    if SkipDir != 0
+        if (SkipDir == 1 and high >= SkipPrice) or (SkipDir == -1 and low <= SkipPrice)
+            RiskCheckF := false
+        SkipDir := 0
+    // trade finished -> loss streak / last win
+    if strategy.position_size == 0 and strategy.closedtrades > ClosedCtr
+        LastPNL := strategy.netprofit - NetAtFlat
+        LastPNLPer = LegNotional > 0 ? LastPNL / LegNotional * 100 : 0.0
+        if LastPNL > 0
+            LossCtr := 0
+            RiskCheckF := paraRiskCheck
+            LastWinPer := LastPNLPer
+        else
+            LossCtr += 1
+            RiskCheckF := false
+        NetAtFlat := strategy.netprofit
+        ClosedCtr := strategy.closedtrades
+    if strategy.position_size == 0
+        Leg1F := false
+        Leg2F := false
+        TGT1F := false
+        TGT2F := false
+        MartMulti := (paraMartingaleMode == "Streak" and LossCtr >= paraMartingaleStreak) ? paraMartingaleQty : 1.0
+    // new fills / partial targets done
+    PosDir = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+    if PosDir != 0
+        string id1 = PosDir == 1 ? 'BUY' : 'SHORT'
+        string id2 = PosDir == 1 ? 'BUY-2' : 'SHORT-2'
+        int idx1 = GetTradeIdx(id1)
+        int idx2 = GetTradeIdx(id2)
+        if idx1 >= 0 and not Leg1F
+            Leg1F := true
+            tradeCtr += 1
+            Leg1Price := strategy.opentrades.entry_price(idx1)
+            Leg1Qty := math.abs(strategy.opentrades.size(idx1))
+            if PosDir == 1
+                BuySL := LegSL
+            else
+                ShortSL := LegSL
+            TGT1Price := RoundToTick(Leg1Price + PosDir * paraTGT * math.abs(Leg1Price - LegSL))
+            TGT1F := false
+            RiskCheckF := false
+        CurSL = PosDir == 1 ? BuySL : ShortSL
+        if idx2 >= 0 and not Leg2F
+            Leg2F := true
+            Leg2Price := strategy.opentrades.entry_price(idx2)
+            Leg2Qty := math.abs(strategy.opentrades.size(idx2))
+            TGT2Price := RoundToTick(Leg2Price + PosDir * paraTGT * math.abs(Leg2Price - CurSL))
+            TGT2F := false
+        if Leg1F and idx1 >= 0 and math.abs(strategy.opentrades.size(idx1)) < Leg1Qty * 0.999
+            TGT1F := true
+        if Leg2F and idx2 >= 0 and math.abs(strategy.opentrades.size(idx2)) < Leg2Qty * 0.999
+            TGT2F := true
+    // trail SL on strong same-colour candles only
+    if PosDir == 1 and GreenCandle and TrailCond
+        BuySL := RoundToTick(math.max(BuySL, low))
+    if PosDir == -1 and RedCandle and TrailCond
+        ShortSL := RoundToTick(math.min(ShortSL, high))
+    // orders for the next candle
+    strategy.cancel('BUY')
+    strategy.cancel('SHORT')
+    strategy.cancel('BUY-2')
+    strategy.cancel('SHORT-2')
+    if PosDir == 0
+        int sigDir = BuySignal ? 1 : ShortSignal ? -1 : 0
+        if sigDir != 0
+            float ePrice = RoundToTick(sigDir == 1 ? high : low)
+            float eSL = RoundToTick(sigDir == 1 ? low : high)
+            float eRiskPer = math.abs(ePrice - eSL) / ePrice * 100
+            if paraRiskCheck and RiskCheckF and eRiskPer >= LastWinPer
+                SkipPrice := ePrice
+                SkipDir := sigDir
+            else
+                PlacedDir := sigDir
+                TradeMulti := MartMulti
+                LegSL := eSL
+                float eQty = GetBaseQty(ePrice) * TradeMulti
+                LegNotional := eQty * ePrice
+                float eTGT = RoundToTick(ePrice + sigDir * paraTGT * math.abs(ePrice - eSL))
+                float partBtcQty = GetDeltaContracts(eQty * PartPer) * paraLotSize
+                float restBtcQty = math.max(0.0, eQty - partBtcQty)
+                float algoQty = GetAlgoQty(eQty, ePrice)
+                float algoPartQty = GetAlgoQty(partBtcQty, ePrice)
+                float algoRestQty = GetAlgoQty(restBtcQty, ePrice)
+                if sigDir == 1
+                    strategy.entry('BUY', strategy.long, comment='Buy', qty=eQty, stop=ePrice, alert_message=GetMyBuyData(algoQty, eQty, ePrice, eSL, paraTGTMode != "Off" ? eTGT : na))
+                    if paraTGTMode != "Off"
+                        strategy.exit(id='LongTP', comment="Partial", from_entry='BUY',
+                             qty_percent=paraTGTQtyPer, limit=eTGT, stop=eSL,
+                             alert_message=GetMySellData(algoPartQty, partBtcQty, eTGT, eSL, eTGT))
+                    strategy.exit(id='LongExit', comment="Exit", from_entry='BUY', stop=eSL, alert_message=GetMySellData(algoRestQty, restBtcQty, eSL, eSL, na))
+                else
+                    strategy.entry('SHORT', strategy.short, comment='Short', qty=eQty, stop=ePrice, alert_message=GetMyShortData(algoQty, eQty, ePrice, eSL, paraTGTMode != "Off" ? eTGT : na))
+                    if paraTGTMode != "Off"
+                        strategy.exit(id='ShortTP', comment="Partial", from_entry='SHORT',
+                             qty_percent=paraTGTQtyPer, limit=eTGT, stop=eSL,
+                             alert_message=GetMyCoverData(algoPartQty, partBtcQty, eTGT, eSL, eTGT))
+                    strategy.exit(id='ShortExit', comment="Exit", from_entry='SHORT', stop=eSL, alert_message=GetMyCoverData(algoRestQty, restBtcQty, eSL, eSL, na))
+    else
+        string id1 = PosDir == 1 ? 'BUY' : 'SHORT'
+        string id2 = PosDir == 1 ? 'BUY-2' : 'SHORT-2'
+        string tp1 = PosDir == 1 ? 'LongTP' : 'ShortTP'
+        string tp2 = PosDir == 1 ? 'LongTP-2' : 'ShortTP-2'
+        string ex1 = PosDir == 1 ? 'LongExit' : 'ShortExit'
+        string ex2 = PosDir == 1 ? 'LongExit-2' : 'ShortExit-2'
+        float CurSL = PosDir == 1 ? BuySL : ShortSL
+        if Leg1F
+            float leg1PartBtc = GetDeltaContracts(Leg1Qty * PartPer) * paraLotSize
+            float leg1RestBtc = math.max(0.0, Leg1Qty - leg1PartBtc)
+            string part1Data = PosDir == 1 ? GetMySellData(GetAlgoQty(leg1PartBtc, Leg1Price), leg1PartBtc, TGT1Price, CurSL, TGT1Price) : GetMyCoverData(GetAlgoQty(leg1PartBtc, Leg1Price), leg1PartBtc, TGT1Price, CurSL, TGT1Price)
+            string rest1Data = PosDir == 1 ? GetMySellData(GetAlgoQty(leg1RestBtc, Leg1Price), leg1RestBtc, CurSL, CurSL, na) : GetMyCoverData(GetAlgoQty(leg1RestBtc, Leg1Price), leg1RestBtc, CurSL, CurSL, na)
+            if paraTGTMode != "Off" and not TGT1F
+                strategy.exit(id=tp1, comment="Partial", from_entry=id1, qty_percent=paraTGTQtyPer, limit=TGT1Price, stop=CurSL, alert_message=part1Data)
+            strategy.exit(id=ex1, comment="Exit", from_entry=id1, stop=CurSL, alert_message=rest1Data)
+        if Leg2F
+            float leg2PartBtc = GetDeltaContracts(Leg2Qty * PartPer) * paraLotSize
+            float leg2RestBtc = math.max(0.0, Leg2Qty - leg2PartBtc)
+            string part2Data = PosDir == 1 ? GetMySellData(GetAlgoQty(leg2PartBtc, Leg2Price), leg2PartBtc, TGT2Price, CurSL, TGT2Price) : GetMyCoverData(GetAlgoQty(leg2PartBtc, Leg2Price), leg2PartBtc, TGT2Price, CurSL, TGT2Price)
+            string rest2Data = PosDir == 1 ? GetMySellData(GetAlgoQty(leg2RestBtc, Leg2Price), leg2RestBtc, CurSL, CurSL, na) : GetMyCoverData(GetAlgoQty(leg2RestBtc, Leg2Price), leg2RestBtc, CurSL, CurSL, na)
+            if paraTGTMode != "Off" and not TGT2F
+                strategy.exit(id=tp2, comment="Partial", from_entry=id2, qty_percent=paraTGTQtyPer, limit=TGT2Price, stop=CurSL, alert_message=part2Data)
+            strategy.exit(id=ex2, comment="Exit", from_entry=id2, stop=CurSL, alert_message=rest2Data)
+        // scale-in: 1 more leg on a later qualifying same-colour candle
+        bool scaleInCond = PosDir == 1 ? (GreenCandle and QualifyCond and AlgoBuyCond) : (RedCandle and QualifyCond and AlgoShortCond)
+        if not Leg2F and paraScaleInCount >= 1 and scaleInCond
+            float sPrice = RoundToTick(PosDir == 1 ? high : low)
+            float sQty = GetBaseQty(sPrice) * TradeMulti
+            float sTGT = RoundToTick(sPrice + PosDir * paraTGT * math.abs(sPrice - CurSL))
+            float sPartBtc = GetDeltaContracts(sQty * PartPer) * paraLotSize
+            float sRestBtc = math.max(0.0, sQty - sPartBtc)
+            if PosDir == 1
+                strategy.entry('BUY-2', strategy.long, comment='Buy Scale-In', qty=sQty, stop=sPrice, alert_message=GetMyBuyData(GetAlgoQty(sQty, sPrice), sQty, sPrice, CurSL, paraTGTMode != "Off" ? sTGT : na))
+                if paraTGTMode != "Off"
+                    strategy.exit(id='LongTP-2', comment="Partial", from_entry='BUY-2',
+                         qty_percent=paraTGTQtyPer, limit=sTGT, stop=CurSL,
+                         alert_message=GetMySellData(GetAlgoQty(sPartBtc, sPrice), sPartBtc, sTGT, CurSL, sTGT))
+                strategy.exit(id='LongExit-2', comment="Exit", from_entry='BUY-2', stop=CurSL, alert_message=GetMySellData(GetAlgoQty(sRestBtc, sPrice), sRestBtc, CurSL, CurSL, na))
+            else
+                strategy.entry('SHORT-2', strategy.short, comment='Short Scale-In', qty=sQty, stop=sPrice, alert_message=GetMyShortData(GetAlgoQty(sQty, sPrice), sQty, sPrice, CurSL, paraTGTMode != "Off" ? sTGT : na))
+                if paraTGTMode != "Off"
+                    strategy.exit(id='ShortTP-2', comment="Partial", from_entry='SHORT-2',
+                         qty_percent=paraTGTQtyPer, limit=sTGT, stop=CurSL,
+                         alert_message=GetMyCoverData(GetAlgoQty(sPartBtc, sPrice), sPartBtc, sTGT, CurSL, sTGT))
+                strategy.exit(id='ShortExit-2', comment="Exit", from_entry='SHORT-2', stop=CurSL, alert_message=GetMyCoverData(GetAlgoQty(sRestBtc, sPrice), sRestBtc, CurSL, CurSL, na))
+    // intraday session end
+    if et and strategy.position_size > 0
+        float closeBtc = math.abs(strategy.position_size)
+        strategy.close_all(comment="Exit",
+             alert_message=GetMySellData(GetAlgoQty(closeBtc, strategy.position_avg_price), closeBtc, close, na, na))
+    if et and strategy.position_size < 0
+        float closeBtc = math.abs(strategy.position_size)
+        strategy.close_all(comment="Exit",
+             alert_message=GetMyCoverData(GetAlgoQty(closeBtc, strategy.position_avg_price), closeBtc, close, na, na))
+if strategy.position_size > 0
+    BuyPrice := strategy.position_avg_price
+    BuyTGT := TGT1Price
+if strategy.position_size < 0
+    ShortPrice := strategy.position_avg_price
+    ShortTGT := TGT1Price
+////======================================================
+////======================================================
+plotshape(paraShowSetups and PlacedDir == 1, "Buy Setup", shape.triangleup, location.belowbar, color.new(color.green, 30), size = size.tiny)
+plotshape(paraShowSetups and PlacedDir == -1, "Short Setup", shape.triangledown, location.abovebar, color.new(color.red, 30), size = size.tiny)
+plot(strategy.position_size > 0 ? BuyPrice : na, color=color.fuchsia, linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size > 0 and paraTGTMode != "Off" and not TGT1F ? BuyTGT : na, color=color.blue, linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size > 0 ? BuySL : na, color=color.orange, linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size < 0 ? ShortPrice : na, color=color.fuchsia, linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size < 0 and paraTGTMode != "Off" and not TGT1F ? ShortTGT : na, color=color.blue, linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size < 0 ? ShortSL : na, color=color.orange, linewidth=1, style=plot.style_linebr)
+////======================================================
+////======================================================
+totalCols = 2
+totalRows = 8
+stgTGTFlag = paraTGTMode != "Off"
+if stgTGTFlag
+    totalRows += 1
+var dashtable = table.new(position.bottom_left, totalCols, totalRows,
+     frame_color=color.new(#000000, 0),
+     frame_width=1,
+     border_color=color.new(#000000, 0),
+     border_width=1)
+cell_up = #237a27
+cell_dn = color.red
+cell_Neut = color.gray
+txt_col = color.white
+table_text_size = size.small
+openProfit = strategy.openprofit
+lastProfit = strategy.closedtrades > 0 ? strategy.closedtrades.profit(strategy.closedtrades - 1) : 0.0
+openProfitColor = openProfit >= 0 ? cell_up : cell_dn
+lastProfitColor = lastProfit >= 0 ? cell_up : cell_dn
+rowCtr = 0
+if barstate.islast and paraShowDashboard
+    table.cell(dashtable, 0, rowCtr, "Delta India Dash", text_color=txt_col, text_size=table_text_size, bgcolor=color.new(color.blue, 80), tooltip="")
+    table.cell(dashtable, 1, rowCtr, '', text_color=txt_col, text_size=table_text_size, bgcolor=color.new(color.blue, 80), tooltip="")
+    table.merge_cells(dashtable, 0, 0, 1, 0)
+    if strategy.position_size > 0
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Buy", text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(strategy.position_avg_price, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Qty. (Lots)", text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(math.abs(strategy.position_size), "#.####") + " (" + str.tostring(GetDeltaContracts(math.abs(strategy.position_size))) + "L)", text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        if stgTGTFlag
+            rowCtr += 1
+            table.cell(dashtable, 0, rowCtr, "TGT", text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+            table.cell(dashtable, 1, rowCtr, TGT1F ? "Done" : str.tostring(BuyTGT, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "SL", text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(BuySL, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "P&L ($)", text_color=txt_col, text_size=table_text_size, bgcolor=openProfitColor, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(openProfit, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=openProfitColor, tooltip="")
+    if strategy.position_size < 0
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Short", text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(strategy.position_avg_price, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Qty. (Lots)", text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(math.abs(strategy.position_size), "#.####") + " (" + str.tostring(GetDeltaContracts(math.abs(strategy.position_size))) + "L)", text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        if stgTGTFlag
+            rowCtr += 1
+            table.cell(dashtable, 0, rowCtr, "TGT", text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+            table.cell(dashtable, 1, rowCtr, TGT1F ? "Done" : str.tostring(ShortTGT, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_up, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "SL", text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(ShortSL, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=cell_dn, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "P&L ($)", text_color=txt_col, text_size=table_text_size, bgcolor=openProfitColor, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(openProfit, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=openProfitColor, tooltip="")
+    if strategy.position_size == 0
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "No Trade", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        table.cell(dashtable, 1, rowCtr, "Relax", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        table.cell(dashtable, 1, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        if stgTGTFlag
+            rowCtr += 1
+            table.cell(dashtable, 0, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+            table.cell(dashtable, 1, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        table.cell(dashtable, 1, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+        table.cell(dashtable, 1, rowCtr, "", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+    if strategy.position_size <= 0 and strategy.position_size[1] > 0
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Exit Buy", text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(lastProfit, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+    else if strategy.position_size >= 0 and strategy.position_size[1] < 0
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Exit Short", text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(lastProfit, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+    else
+        rowCtr += 1
+        table.cell(dashtable, 0, rowCtr, "Last P&L", text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+        table.cell(dashtable, 1, rowCtr, str.tostring(lastProfit, format.mintick), text_color=txt_col, text_size=table_text_size, bgcolor=lastProfitColor, tooltip="")
+    rowCtr += 1
+    table.cell(dashtable, 0, rowCtr, "Loss Streak", text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+    table.cell(dashtable, 1, rowCtr, str.tostring(LossCtr), text_color=txt_col, text_size=table_text_size, bgcolor=cell_Neut, tooltip="")
+    rowCtr += 1
+    table.cell(dashtable, 0, rowCtr, "Next Qty. x", text_color=txt_col, text_size=table_text_size, bgcolor=MartMulti > 1 ? color.orange : cell_Neut, tooltip="")
+    table.cell(dashtable, 1, rowCtr, str.tostring(MartMulti) + (RiskCheckF ? " | Risk < " + str.tostring(LastWinPer, "#.##") + "%" : ""), text_color=txt_col, text_size=table_text_size, bgcolor=MartMulti > 1 ? color.orange : cell_Neut, tooltip="")
+////======================================================
